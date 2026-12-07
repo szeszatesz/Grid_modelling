@@ -1,3 +1,4 @@
+from pathlib import Path
 from pp_builder import NetworkBuilder, LoadFlowRunner
 from pp_builder.config import DEFAULT_LOAD_SCALING, RATING_SEASON_SUMMER, RATING_SEASON_WINTER
 from pp_builder.network_topology import report_islands
@@ -6,12 +7,13 @@ from pandapower import to_excel, to_excel_with_names
 from pandapower.diagnostic.diagnostic_helpers import diagnostic
 from pandapower.diagnostic.diagnostic_functions import MultipleVoltageControllingElementsPerBus
 from pandapower.plotting.plotly import simple_plotly, vlevel_plotly, pf_res_plotly
+from plotly_vlevel_fix import vlevel_plotly_fixed
 import datetime
 
 
 # ── 1. Build the network ──────────────────────────────────────────────────────
 builder = NetworkBuilder()
-building = True
+building = False
 if building:
     net = builder.build(
         excel_path="PandaPower/input_data/2034sn_fp1_tv1_3_none-torf_de_all_v22_celallapot_zarlat_summer_small_load_increase.xlsx",
@@ -27,7 +29,7 @@ if building:
         battery_mode=-1,  # Battery mode: -1 = charging (load), 0 = idle, +1 = discharging (production)
     )
 else:
-    #net = builder.load("PandaPower/models/model_20261107_085931.json")
+    net = builder.load("PandaPower/models/model_20261123_170231.json")
 
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -74,7 +76,27 @@ if exe_lf:
 
 #draw_network(net, output_path="network_bus_cord.png", show_labels=True)
 #simple_plotly(net,filename=f"PandaPower/models/network_simple_plotly_{timestamp}.html")
-#vlevel_plotly(net, filename=f"PandaPower/models/network_vlevel_plotly_{timestamp}.html", auto_open=False, bus_size=10, line_width=1, respect_switches=False, zoomlevel=8, use_line_geo=False, on_map=False, map_style='basic', projection='23700')
+#vlevel_plotly_fixed(net, filename=f"PandaPower/models/network_vlevel_plotly_{timestamp}.html", auto_open=False, bus_size=10, line_width=1, respect_switches=False, zoomlevel=8, use_line_geo=False, on_map=False, map_style='basic', projection='23700')
+output_file = Path(
+    f"PandaPower/models/network_vlevel_plotly_{timestamp}.html"
+)
+output_file.parent.mkdir(parents=True, exist_ok=True)
+
+fig = vlevel_plotly_fixed(
+    net,
+    min_vn_kv=132.0,
+    filename=str(output_file),
+    auto_open=False,
+    bus_size=10,
+    line_width=1,
+    respect_switches=False,
+    zoomlevel=8,
+    use_line_geo=False,
+    on_map=False,
+    map_style="basic",
+    projection="23700",
+)
+
 #pf_res_plotly(net, filename=f"PandaPower/models/network_vlevel_plotly_{timestamp}.html", auto_open=False, bus_size=10, line_width=1, zoomlevel=8, use_line_geo=False, on_map=True, map_style='basic')
 
 # --- 4. Print summary of the network ---

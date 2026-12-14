@@ -2,8 +2,9 @@
 
 delta_percent = |post - base| / |base| * 100, a formula in a new column.
 The threshold sits in an editable cell, so colours update live in Excel.
-  yellow : delta_percent <= threshold (violation essentially unchanged)
-  red    : delta_percent  > threshold, or no usable base value (new/unknown)
+  yellow : the outage relieves the violation (overload/overvoltage: post < base,
+           undervoltage: post > base) OR delta_percent <= threshold
+  red    : otherwise, incl. no usable base value (new/unknown)
 """
 from __future__ import annotations
 import math
@@ -25,15 +26,24 @@ def validate_threshold(value) -> float:
     return threshold
 
 
+def relief_formula(kind: str, base: str, post: str, row: int = 2) -> str:
+    """Excel boolean expression: the outage relieves the violation in this row."""
+    k, b, p = f"${kind}{row}", f"${base}{row}", f"${post}{row}"
+    return (f'AND(ISNUMBER({b}),ISNUMBER({p}),'
+            f'OR(AND(OR({k}="overload",{k}="overvoltage"),{p}<{b}),'
+            f'AND({k}="undervoltage",{p}>{b})))')
+
+
 def highlight_violations(ws, threshold_percent: float = 0.5) -> None:
     """Add delta_percent, the threshold cell and conditional fills to ws."""
     threshold = validate_threshold(threshold_percent)
     headers = {cell.value: cell.column for cell in ws[1]}
-    for name in ("base_value", "post_value"):
+    for name in ("base_value", "post_value", "kind"):
         if name not in headers:
             raise KeyError(f"Violations sheet has no {name!r} column")
     base = get_column_letter(headers["base_value"])
     post = get_column_letter(headers["post_value"])
+    kind = get_column_letter(headers["kind"])
     pct_col = ws.max_column + 1
     pct = get_column_letter(pct_col)
     last_data = ws.max_row
@@ -47,7 +57,8 @@ def highlight_violations(ws, threshold_percent: float = 0.5) -> None:
         cell.number_format = "0.0000"
     label_col, value_col = pct_col + 2, pct_col + 3
     ws.cell(row=1, column=label_col,
-            value="Threshold [%]: yellow = change <= threshold, red = above or no base").font = Font(bold=True)
+            value="Threshold [%]: yellow = outage relieves the violation or change <= threshold, red = otherwise"
+            ).font = Font(bold=True)
     value = ws.cell(row=1, column=value_col, value=threshold)
     value.font = Font(bold=True, color="0000FF")
     value.number_format = "0.0000"
@@ -57,8 +68,9 @@ def highlight_violations(ws, threshold_percent: float = 0.5) -> None:
     if last_data >= 2:
         area = f"A2:{pct}{last_data}"
         t = f"${get_column_letter(value_col)}$1"
+        relief = relief_formula(kind, base, post)
         ws.conditional_formatting.add(area, FormulaRule(
-            formula=[f'AND(${pct}2<>"",${pct}2<={t})'], fill=YELLOW, stopIfTrue=True))
+            formula=[f'OR({relief},AND(${pct}2<>"",${pct}2<={t}))'], fill=YELLOW, stopIfTrue=True))
         ws.conditional_formatting.add(area, FormulaRule(
-            formula=[f'OR(${pct}2="",${pct}2>{t})'], fill=RED, stopIfTrue=True))
+            formula=[f'NOT({relief})'], fill=RED, stopIfTrue=True))
     ws.auto_filter.ref = f"A1:{pct}{max(last_data, 1)}"

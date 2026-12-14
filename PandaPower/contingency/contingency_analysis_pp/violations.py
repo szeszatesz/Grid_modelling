@@ -19,8 +19,9 @@ class Violation:
     pre_existing: bool | None = None
     # |post - base| / |base| * 100; None when no usable base value exists.
     delta_percent: float | None = None
-    # False: the outage barely changes this violation (<= threshold). It is
-    # still reported, but ignored when searching the installable capacity.
+    # False: the outage does not make this violation meaningfully worse, i.e.
+    # it relieves it (loading/voltage moves back towards the limit) or changes
+    # it by <= the threshold. Still reported, but ignored by the capacity search.
     significant: bool = True
 
 
@@ -47,10 +48,39 @@ def validate_significance_threshold(value) -> float | None:
     return threshold
 
 
-def _classify(base, post, threshold) -> tuple[float | None, bool]:
-    """(delta_percent, significant). No base value => always significant."""
+def relieves_violation(kind: str, base, post) -> bool:
+    """True if the outage moves the monitored value back towards its limit.
+
+    overload / overvoltage: post < base.  undervoltage: post > base.
+    Other kinds (target_voltage_change, non_convergence) have no direction.
+    """
+    try:
+        base, post = float(base), float(post)
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(base) and math.isfinite(post)):
+        return False
+    if kind in ("overload", "overvoltage"):
+        return post < base
+    if kind == "undervoltage":
+        return post > base
+    return False
+
+
+def _classify(kind, base, post, threshold) -> tuple[float | None, bool]:
+    """(delta_percent, significant).
+
+    threshold None            -> everything significant (no filtering).
+    outage relieves violation -> insignificant, however large the change.
+    no base value             -> significant.
+    otherwise                 -> significant if delta_percent > threshold.
+    """
     pct = relative_change_percent(base, post)
-    if threshold is None or pct is None:
+    if threshold is None:
+        return pct, True
+    if relieves_violation(kind, base, post):
+        return pct, False
+    if pct is None:
         return pct, True
     return pct, pct > threshold
 
@@ -76,9 +106,11 @@ def check_violations(results: Iterable[ContingencyResult], *,
     """Return post-contingency violations with base/post/delta audit values.
 
     Every violation is returned. With ``significance_threshold_percent`` set,
-    violations whose relative base->post change is <= the threshold carry
-    ``significant=False``; capacity searches only consider ``significant`` ones.
-    Violations without a base value (including non-convergence) always count.
+    a violation carries ``significant=False`` when the outage relieves it
+    (e.g. an already overloaded line gets LESS loaded - whatever the size of
+    the decrease) or changes it by <= the threshold; capacity searches only
+    consider ``significant`` ones. Violations without a base value (including
+    non-convergence) always count.
     """
     threshold = validate_significance_threshold(significance_threshold_percent)
     ignored = ignored_elements or set()
@@ -97,7 +129,7 @@ def check_violations(results: Iterable[ContingencyResult], *,
                 continue
             base = _branch_base_value(result, ref)
             delta = None if base is None else post - base
-            pct, significant = _classify(base, post, threshold)
+            pct, significant = _classify("overload", base, post, threshold)
             violations.append(Violation(
                 case, "overload", ref.element_type, ref.index, post,
                 max_loading_percent,
@@ -110,7 +142,7 @@ def check_violations(results: Iterable[ContingencyResult], *,
         if not math.isnan(delta) and delta > voltage_change_limit_pu:
             base = result.base_v_target_pu
             post = result.post_v_target_pu
-            pct, significant = _classify(base, post, threshold)
+            pct, significant = _classify("target_voltage_change", base, post, threshold)
             violations.append(Violation(
                 case, "target_voltage_change", "bus", result.target_bus,
                 delta, voltage_change_limit_pu,
@@ -127,8 +159,8 @@ def check_violations(results: Iterable[ContingencyResult], *,
                 continue
             base = result.base.bus_vm_pu.get(bus)
             delta = None if base is None else post - base
-            pct, significant = _classify(base, post, threshold)
             if min_voltage_pu is not None and post < min_voltage_pu:
+                pct, significant = _classify("undervoltage", base, post, threshold)
                 violations.append(Violation(
                     case, "undervoltage", "bus", bus, post, min_voltage_pu,
                     f"bus[{bus}] voltage is {post:.5f} pu",
@@ -137,6 +169,7 @@ def check_violations(results: Iterable[ContingencyResult], *,
                     pct, significant,
                 ))
             if max_voltage_pu is not None and post > max_voltage_pu:
+                pct, significant = _classify("overvoltage", base, post, threshold)
                 violations.append(Violation(
                     case, "overvoltage", "bus", bus, post, max_voltage_pu,
                     f"bus[{bus}] voltage is {post:.5f} pu",

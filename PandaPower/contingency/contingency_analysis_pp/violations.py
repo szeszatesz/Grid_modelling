@@ -1,5 +1,5 @@
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Hashable, Iterable, Mapping
 import math
 from .models import ContingencyResult, ElementRef
@@ -17,169 +17,188 @@ class Violation:
     post_value: float | None = None
     delta_value: float | None = None
     pre_existing: bool | None = None
-    # |post - base| / |base| * 100; None when no usable base value exists.
     delta_percent: float | None = None
-    # False: the outage does not make this violation meaningfully worse, i.e.
-    # it relieves it (loading/voltage moves back towards the limit) or changes
-    # it by <= the threshold. Still reported, but ignored by the capacity search.
     significant: bool = True
+    contingency_significant: bool = True
+    reference_post_value: float | None = None
+    project_value_delta: float | None = None
+    project_worsening: float | None = None
+    project_impact_tolerance: float | None = None
+    project_impact_units: str | None = None
+    background_contingency_violation: bool | None = None
+    project_worsens_violation: bool | None = None
+    blocking_reason: str = "not_evaluated"
 
 
-def relative_change_percent(base, post) -> float | None:
-    """|post - base| / |base| * 100, or None without a usable (non-zero) base."""
+def relative_change_percent(base, post):
+    if not finite(base) or not finite(post) or float(base) == 0:
+        return None
+    return abs(float(post)-float(base))/abs(float(base))*100.0
+
+
+def finite(value):
     try:
-        base, post = float(base), float(post)
-    except (TypeError, ValueError):
-        return None
-    if not (math.isfinite(base) and math.isfinite(post)) or base == 0.0:
-        return None
-    return abs(post - base) / abs(base) * 100.0
+        return math.isfinite(float(value))
+    except (ValueError, TypeError):
+        return False
 
 
-def validate_significance_threshold(value) -> float | None:
+def validate_significance_threshold(value):
     if value is None:
         return None
-    try:
-        threshold = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("significance_threshold_percent must be a number or None") from exc
-    if not math.isfinite(threshold) or threshold < 0:
-        raise ValueError("significance_threshold_percent must be finite and >= 0")
-    return threshold
+    if not finite(value) or float(value) < 0:
+        raise ValueError("Threshold must be finite and nonnegative")
+    return float(value)
 
 
-def relieves_violation(kind: str, base, post) -> bool:
-    """True if the outage moves the monitored value back towards its limit.
-
-    overload / overvoltage: post < base.  undervoltage: post > base.
-    Other kinds (target_voltage_change, non_convergence) have no direction.
-    """
-    try:
-        base, post = float(base), float(post)
-    except (TypeError, ValueError):
+def relieves_violation(kind, base, post):
+    if not finite(base) or not finite(post):
         return False
-    if not (math.isfinite(base) and math.isfinite(post)):
-        return False
-    if kind in ("overload", "overvoltage"):
-        return post < base
+    if kind in {"overload", "overvoltage"}:
+        return float(post) < float(base)
     if kind == "undervoltage":
-        return post > base
+        return float(post) > float(base)
     return False
 
 
-def _classify(kind, base, post, threshold) -> tuple[float | None, bool]:
-    """(delta_percent, significant).
-
-    threshold None            -> everything significant (no filtering).
-    outage relieves violation -> insignificant, however large the change.
-    no base value             -> significant.
-    otherwise                 -> significant if delta_percent > threshold.
-    """
-    pct = relative_change_percent(base, post)
-    if threshold is None:
-        return pct, True
-    if relieves_violation(kind, base, post):
-        return pct, False
-    if pct is None:
-        return pct, True
-    return pct, pct > threshold
+def _branch_base_value(result, ref):
+    return {"line": result.base.line_loading_percent, "trafo": result.base.trafo_loading_percent,
+            "trafo3w": result.base.trafo3w_loading_percent}.get(ref.element_type, {}).get(ref.index)
 
 
-def _branch_base_value(result: ContingencyResult, ref: ElementRef) -> float | None:
-    values = {
-        "line": result.base.line_loading_percent,
-        "trafo": result.base.trafo_loading_percent,
-        "trafo3w": result.base.trafo3w_loading_percent,
-    }.get(ref.element_type, {})
-    return values.get(ref.index)
+def case_key(result):
+    # Names are display labels, not unique identifiers.
+    return result.outage.element_type, result.outage.index
 
 
-def check_violations(results: Iterable[ContingencyResult], *,
-                     max_loading_percent: float = 100.0,
-                     voltage_change_limit_pu: float = 0.02,
-                     min_voltage_pu: float | None = None,
-                     max_voltage_pu: float | None = None,
-                     ignored_elements: set[ElementRef] | None = None,
-                     bus_nominal_kv: Mapping[Hashable, float] | None = None,
-                     voltage_limits_min_kv: float | None = None,
-                     significance_threshold_percent: float | None = None) -> list[Violation]:
-    """Return post-contingency violations with base/post/delta audit values.
+def reference_map(results):
+    refs = {}
+    for r in results:
+        key = case_key(r)
+        if key in refs:
+            raise ValueError(f"Duplicate outage identity {key!r}")
+        if not r.converged:
+            raise ValueError(f"No converged no-project reference for {key!r}; incremental assessment aborted")
+        refs[key] = r
+    return refs
 
-    Every violation is returned. With ``significance_threshold_percent`` set,
-    a violation carries ``significant=False`` when the outage relieves it
-    (e.g. an already overloaded line gets LESS loaded - whatever the size of
-    the decrease) or changes it by <= the threshold; capacity searches only
-    consider ``significant`` ones. Violations without a base value (including
-    non-convergence) always count.
+
+def value_in_result(result, kind, element_type, index):
+    if kind == "overload":
+        return {"line": result.post.line_loading_percent, "trafo": result.post.trafo_loading_percent,
+                "trafo3w": result.post.trafo3w_loading_percent}.get(element_type, {}).get(index)
+    if kind in {"undervoltage", "overvoltage"}:
+        return result.post.bus_vm_pu.get(index)
+    if kind == "target_voltage_change":
+        return result.voltage_change_pu
+    return None
+
+
+def apply_project_impact(v, reference, loading_tolerance_pp, voltage_tolerance_pu):
+    """Same outage comparison; retain the old outage-significance gate as well."""
+    if v.kind == "non_convergence":
+        return replace(v, significant=True, blocking_reason="candidate_non_convergence")
+    ref = value_in_result(reference, v.kind, v.element_type, v.element_index)
+    tol = loading_tolerance_pp if v.kind == "overload" else voltage_tolerance_pu
+    units = "loading_percentage_points" if v.kind == "overload" else "pu"
+    if not finite(ref) or not finite(v.value):
+        return replace(v, significant=True, reference_post_value=None,
+                       project_impact_tolerance=tol, project_impact_units=units,
+                       blocking_reason="missing_reference_value")
+    ref = float(ref)
+    delta = float(v.value) - ref
+    worsening = -delta if v.kind == "undervoltage" else delta
+    background = ref < v.limit if v.kind == "undervoltage" else ref > v.limit
+    worsens = worsening > tol and not math.isclose(worsening, tol, abs_tol=1e-10, rel_tol=1e-12)
+    blocking = v.contingency_significant and worsens
+    reason = ("project_worsens_background" if background else "project_creates_violation") if blocking else (
+        "outage_change_insignificant" if not v.contingency_significant else
+        "project_relieves_background" if worsening < 0 else "project_impact_within_tolerance")
+    return replace(v, significant=blocking, reference_post_value=ref, project_value_delta=delta,
+        project_worsening=worsening, project_impact_tolerance=tol, project_impact_units=units,
+        background_contingency_violation=background, project_worsens_violation=worsens,
+        blocking_reason=reason)
+
+
+def check_violations(results: Iterable[ContingencyResult], *, max_loading_percent=100.0,
+                     voltage_change_limit_pu=0.02, min_voltage_pu=None, max_voltage_pu=None,
+                     ignored_elements=None, bus_nominal_kv=None, voltage_limits_min_kv=None,
+                     significance_threshold_percent=None, monitored_elements=None,
+                     reference_results=None, project_loading_tolerance_pp=0.5,
+                     project_voltage_tolerance_pu=0.001):
+    """Return ALL violations. significant is the final capacity-blocking decision.
+
+    Outage and monitoring scopes are independent. If reference_results is given,
+    final significance requires both the existing outage-change gate and material
+    project worsening relative to the same no-project contingency. Missing data
+    blocks conservatively. Reference non-convergence aborts assessment.
+    No N-0 adequacy check or supply-loss detection is added by this function.
     """
     threshold = validate_significance_threshold(significance_threshold_percent)
+    for t in (project_loading_tolerance_pp, project_voltage_tolerance_pu):
+        if validate_significance_threshold(t) is None:
+            raise ValueError("Project impact tolerances cannot be None")
     ignored = ignored_elements or set()
-    nominal_kv = bus_nominal_kv or {}
-    violations: list[Violation] = []
-    for result in results:
-        case = result.outage.case_id
-        if not result.converged:
-            violations.append(Violation(
-                case, "non_convergence", None, None, None, None,
-                result.error or "Power flow did not converge"
-            ))
+    nominal = bus_nominal_kv or {}
+    refs = None if reference_results is None else (reference_results if isinstance(reference_results, dict)
+                                                  else reference_map(reference_results))
+    answer = []
+    for r in results:
+        ref_result = None
+        if refs is not None:
+            if case_key(r) not in refs or not refs[case_key(r)].converged:
+                raise ValueError(f"Missing converged reference for outage {case_key(r)!r}")
+            ref_result = refs[case_key(r)]
+        def add(kind, table, idx, value, limit, base, post, pre_existing, message):
+            pct = relative_change_percent(base, post)
+            if threshold is None:
+                sig = True
+            elif pct is None:
+                sig = True
+            elif relieves_violation(kind, base, post):
+                sig = False
+            else:
+                sig = pct > threshold and not math.isclose(pct, threshold, abs_tol=1e-10, rel_tol=1e-12)
+            v = Violation(r.outage.case_id, kind, table, idx, value, limit, message,
+                base, post, None if not finite(base) or not finite(post) else post-base,
+                pre_existing, pct, sig, sig,
+                blocking_reason="outage_significant" if sig else "outage_change_insignificant")
+            if ref_result is not None:
+                v = apply_project_impact(v, ref_result, project_loading_tolerance_pp, project_voltage_tolerance_pu)
+            answer.append(v)
+        def monitored(table, idx):
+            elem = ElementRef(table, idx)
+            return elem not in ignored and (monitored_elements is None or elem in monitored_elements)
+        if not r.converged:
+            add("non_convergence", None, None, None, None, None, None, None,
+                r.error or "Power flow did not converge")
             continue
-        for ref, post in result.overloaded(max_loading_percent).items():
-            if ref in ignored:
+        for elem, post in r.overloaded(max_loading_percent).items():
+            if not monitored(elem.element_type, elem.index):
                 continue
-            base = _branch_base_value(result, ref)
-            delta = None if base is None else post - base
-            pct, significant = _classify("overload", base, post, threshold)
-            violations.append(Violation(
-                case, "overload", ref.element_type, ref.index, post,
-                max_loading_percent,
-                f"{ref.element_type}[{ref.index}] loaded to {post:.2f}%",
-                base, post, delta,
-                None if base is None else base > max_loading_percent,
-                pct, significant,
-            ))
-        delta = result.voltage_change_pu
-        if not math.isnan(delta) and delta > voltage_change_limit_pu:
-            base = result.base_v_target_pu
-            post = result.post_v_target_pu
-            pct, significant = _classify("target_voltage_change", base, post, threshold)
-            violations.append(Violation(
-                case, "target_voltage_change", "bus", result.target_bus,
-                delta, voltage_change_limit_pu,
-                f"Target voltage changed by {delta:.5f} pu",
-                base, post, post - base, False, pct, significant,
-            ))
-        for bus, post in result.post.bus_vm_pu.items():
-            ref = ElementRef("bus", bus)
-            if ref in ignored:
+            base = _branch_base_value(r, elem)
+            add("overload", elem.element_type, elem.index, post, max_loading_percent, base, post,
+                None if not finite(base) else base > max_loading_percent,
+                f"{elem.element_type}[{elem.index}] loaded to {post:.2f}%")
+        delta = r.voltage_change_pu
+        if finite(delta) and delta > voltage_change_limit_pu and monitored("bus", r.target_bus):
+            add("target_voltage_change", "bus", r.target_bus, delta, voltage_change_limit_pu,
+                r.base_v_target_pu, r.post_v_target_pu, False, f"Target voltage changed by {delta:.5f} pu")
+        for bus, post in r.post.bus_vm_pu.items():
+            if not monitored("bus", bus):
                 continue
-            vn_kv = nominal_kv.get(bus)
-            if (voltage_limits_min_kv is not None and vn_kv is not None
-                    and float(vn_kv) < float(voltage_limits_min_kv)):
+            kv = nominal.get(bus)
+            if voltage_limits_min_kv is not None and kv is not None and kv < voltage_limits_min_kv:
                 continue
-            base = result.base.bus_vm_pu.get(bus)
-            delta = None if base is None else post - base
+            base = r.base.bus_vm_pu.get(bus)
             if min_voltage_pu is not None and post < min_voltage_pu:
-                pct, significant = _classify("undervoltage", base, post, threshold)
-                violations.append(Violation(
-                    case, "undervoltage", "bus", bus, post, min_voltage_pu,
-                    f"bus[{bus}] voltage is {post:.5f} pu",
-                    base, post, delta,
-                    None if base is None else base < min_voltage_pu,
-                    pct, significant,
-                ))
+                add("undervoltage", "bus", bus, post, min_voltage_pu, base, post,
+                    None if not finite(base) else base < min_voltage_pu, f"bus[{bus}] voltage is {post:.5f} pu")
             if max_voltage_pu is not None and post > max_voltage_pu:
-                pct, significant = _classify("overvoltage", base, post, threshold)
-                violations.append(Violation(
-                    case, "overvoltage", "bus", bus, post, max_voltage_pu,
-                    f"bus[{bus}] voltage is {post:.5f} pu",
-                    base, post, delta,
-                    None if base is None else base > max_voltage_pu,
-                    pct, significant,
-                ))
-    return violations
+                add("overvoltage", "bus", bus, post, max_voltage_pu, base, post,
+                    None if not finite(base) else base > max_voltage_pu, f"bus[{bus}] voltage is {post:.5f} pu")
+    return answer
 
 
-def significant_only(violations: Iterable[Violation]) -> list[Violation]:
-    """Violations that should limit the installable capacity."""
+def significant_only(violations):
     return [v for v in violations if v.significant]

@@ -2,8 +2,12 @@
 from pp_builder.network_builder import NetworkBuilder
 from contingency.contingency_analysis_pp import (
     ContingencyStudy, StudyConfig, ElementRef,
-    add_busbar_to_line, modify_elements, switch_off, switch_on,
+    add_busbar_to_line, modify_elements, switch_off, switch_on, delete_busbars
 )
+from pandapower import to_excel_with_names
+import datetime
+
+timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
 builder = NetworkBuilder()
 net = builder.load("PandaPower/models/model_20261123_143227.json")
@@ -13,8 +17,42 @@ net = builder.load("PandaPower/models/model_20261123_143227.json")
 # modify_elements(net, "load", {"name": ["LOAD_A", "LOAD_B"]}, scaling=0.95)
 # switch_off(net, "trafo", "TRAFO_1")
 # switch_on(net, "trafo", "TRAFO_1")
-# new_bus, line_1, line_2 = add_busbar_to_line(net, "LINE_A", 0.35,
-#                                               name="NEW 132 kV BUS")
+# new_bus, line_1, line_2 = add_busbar_to_line(net, "LINE_A", 0.35, name="NEW 132 kV BUS")
+
+"""modify_elements(net, "line", "LINE_A", max_i_ka=1.5)
+
+modify_elements(
+    net,
+    "bus",
+    "vn_kv >= 220 and in_service",
+    max_vm_pu=1.08,
+    allow_new_columns=True,
+)
+
+switch_off(net, "line", [10, 11])
+switch_on(net, "line", [10, 11])
+
+delete_busbars(net, {"name": "BUS_TO_REMOVE"})
+
+new_bus, line_1, line_2 = add_busbar_to_line(
+    net,
+    "LINE_A",
+    0.35,
+    name="NEW 132 kV BUS",
+)
+
+new_bus, line_1, line_2 = add_busbar_to_line(
+    net,
+    "LINE_B",
+    12.5,
+    position_unit="km",
+)"""
+
+delete_busbars(net, {"name": "MESZGM11    11.000"})
+
+
+
+
 
 study = ContingencyStudy(
     net=net,
@@ -34,7 +72,7 @@ study = ContingencyStudy(
         scale_existing_generators=True,
         generator_scaling_basis = "installed",  # or "setpoint" MW basis
         load_scales = {
-            "summer": {"P": 1.0, "Q": 1.0},
+            "summer": {"P": 0.8, "Q": 0.8},   
             "winter": {"P": 1.0, "Q": 1.0},
         },
         generator_scales = {
@@ -44,7 +82,7 @@ study = ContingencyStudy(
             "MEKH_0_5_TO_5": {"summer": 0.8, "winter": 0.30},
             "MEKH_ABOVE_5": {"summer": 0.9, "winter": 0.30},
             "BTM_MV": {"summer": 0.7, "winter": 0.3},
-            "DISTRIBUTED_22KV": {"summer": 0.7, "winter": 0.3},
+            "DISTRIBUTED_22KV": {"summer": 0.8, "winter": 0.3},
             "battery": {"summer": 0, "winter": 0.0},   
         },
         power_flow_options={
@@ -55,7 +93,10 @@ study = ContingencyStudy(
             "max_iteration": 50,
             "tolerance_mva": 1e-8,
         },
-        violation_change_threshold_percent = 0.5,
+        violation_change_threshold_percent=2.0,  # Existing relative outage-change rule
+        project_impact_filter_enabled=True,
+        project_loading_tolerance_pp=0.5,        # Loading percentage points
+        project_voltage_tolerance_pu=0.001,      # Voltage worsening
     ),
 )
 
